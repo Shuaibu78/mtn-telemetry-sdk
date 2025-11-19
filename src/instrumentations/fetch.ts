@@ -1,4 +1,5 @@
 import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
+import type { TelemetryRateLimiter } from '../utils/rate-limiter';
 
 const RequestCtor = (globalThis as { Request?: new (...args: any[]) => any }).Request;
 const HeadersCtor = (globalThis as { Headers?: new (...args: any[]) => any }).Headers;
@@ -42,7 +43,9 @@ function buildHeaders(
   return headers as unknown as NormalizedInit['headers'];
 }
 
-export function installFetchInstrumentation(): () => Promise<void> {
+export function installFetchInstrumentation(
+  rateLimiter?: TelemetryRateLimiter
+): () => Promise<void> {
   const originalFetch = globalThis.fetch;
   if (typeof originalFetch !== 'function') {
     return async () => {};
@@ -63,6 +66,12 @@ export function installFetchInstrumentation(): () => Promise<void> {
     const url =
       (request as { url?: string } | null)?.url ??
       (typeof input === 'string' ? input : (input as { url?: string })?.url);
+
+    // Check rate limiter before creating span
+    if (rateLimiter && !rateLimiter.canRecordSpan()) {
+      // Rate limited - execute fetch without tracing
+      return originalFetch(input as any, init as any);
+    }
 
     return tracer.startActiveSpan(
       `HTTP ${method}`,
