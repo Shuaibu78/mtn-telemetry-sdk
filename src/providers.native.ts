@@ -22,6 +22,36 @@ import type { ProviderBundle } from './providers/types';
 const DEFAULT_TRACE_URL = 'http://localhost:4318/v1/traces';
 const DEFAULT_METRIC_URL = 'http://localhost:4318/v1/metrics';
 
+// Mutable sampler for dynamic updates - same as in providers.ts
+class MutableRatioSampler {
+  private sampler: TraceIdRatioBasedSampler;
+  private ratio: number;
+
+  constructor(initialRatio: number) {
+    this.ratio = initialRatio;
+    this.sampler = new TraceIdRatioBasedSampler(initialRatio);
+  }
+
+  shouldSample(...args: any[]) {
+    return (this.sampler.shouldSample as any)(...args);
+  }
+
+  setRatio(ratio: number): void {
+    if (ratio !== this.ratio) {
+      this.ratio = ratio;
+      this.sampler = new TraceIdRatioBasedSampler(ratio);
+    }
+  }
+
+  getRatio(): number {
+    return this.ratio;
+  }
+
+  toString(): string {
+    return `MutableRatioSampler{${this.ratio}}`;
+  }
+}
+
 export function buildProviders(opts: OTelRNOptions & { resource: Resource }): ProviderBundle {
   const otlp = opts.otlp ?? {};
 
@@ -30,10 +60,12 @@ export function buildProviders(opts: OTelRNOptions & { resource: Resource }): Pr
     headers: otlp.headers,
   });
 
+  const mutableSampler = new MutableRatioSampler(opts.samplingRatio ?? 1);
+
   const tracerProvider = new BasicTracerProvider({
     resource: opts.resource,
     sampler: new ParentBasedSampler({
-      root: new TraceIdRatioBasedSampler(opts.samplingRatio ?? 1),
+      root: mutableSampler as any,
     }),
     spanProcessors: [new BatchSpanProcessor(traceExporter)],
   });
@@ -93,7 +125,29 @@ export function buildProviders(opts: OTelRNOptions & { resource: Resource }): Pr
     }
   };
 
-  return { tracerProvider, meterProvider, shutdown };
+  const setSamplingRatio = (ratio: number) => {
+    mutableSampler.setRatio(ratio);
+  };
+
+  const getSamplingRatio = () => {
+    return mutableSampler.getRatio();
+  };
+
+  const getExporterMetrics = () => {
+    return {
+      traceExporter: null,
+      metricExporter: null,
+    };
+  };
+
+  return {
+    tracerProvider,
+    meterProvider,
+    shutdown,
+    setSamplingRatio,
+    getSamplingRatio,
+    getExporterMetrics,
+  };
 }
 
 export type { ProviderBundle } from './providers/types';

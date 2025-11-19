@@ -1,5 +1,6 @@
 import { SpanKind, trace } from '@opentelemetry/api';
 import type { NavigationContainerLike } from '../types';
+import type { TelemetryRateLimiter } from '../utils/rate-limiter';
 
 export interface NavigationInstrumentation {
   attach(ref: NavigationContainerLike | null | undefined): void;
@@ -8,7 +9,8 @@ export interface NavigationInstrumentation {
 }
 
 export function installReactNavigationInstrumentation(
-  navigationRef?: NavigationContainerLike | null
+  navigationRef?: NavigationContainerLike | null,
+  rateLimiter?: TelemetryRateLimiter
 ): NavigationInstrumentation {
   const tracer = trace.getTracer('mtn-sdk:navigation');
 
@@ -26,6 +28,11 @@ export function installReactNavigationInstrumentation(
     }
 
     const listener = () => {
+      // Check rate limiter before creating span
+      if (rateLimiter && !rateLimiter.canRecordSpan()) {
+        return;
+      }
+
       const route = ref.getCurrentRoute?.();
       const name = route?.name ?? 'unknown';
       tracer.startActiveSpan(

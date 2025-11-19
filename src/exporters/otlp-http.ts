@@ -3,6 +3,8 @@ import type { Attributes, HrTime, Link, SpanAttributes } from '@opentelemetry/ap
 import type { Resource } from '@opentelemetry/resources';
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
 import { ExportResultCode } from '@opentelemetry/core';
+import { ExportQueue, type QueueOptions, type QueueMetrics } from './queue';
+import { AttributeSanitizer, type AttributeSanitizerOptions } from '../utils/attribute-sanitizer';
 import {
   AggregationTemporality,
   DataPointType,
@@ -48,6 +50,8 @@ interface ExporterOptions {
   url: string;
   headers?: Record<string, string>;
   timeoutMillis?: number;
+  queueOptions?: QueueOptions;
+  attributeSanitizer?: AttributeSanitizerOptions;
 }
 
 type AnyValue =
@@ -250,12 +254,16 @@ function toAnyValue(value: unknown): AnyValue {
   return { stringValue: String(value) };
 }
 
-function toKeyValue(attributes: SpanAttributes | Attributes | undefined): KeyValue[] {
+function toKeyValue(
+  attributes: SpanAttributes | Attributes | undefined,
+  sanitizer?: AttributeSanitizer
+): KeyValue[] {
   if (!attributes) {
     return [];
   }
 
-  const entries = Object.entries(attributes);
+  const sanitized = sanitizer ? sanitizer.sanitize(attributes) : attributes;
+  const entries = Object.entries(sanitized);
   return entries.map(([key, value]) => ({ key, value: toAnyValue(value) }));
 }
 
@@ -280,26 +288,29 @@ function bytesToBase64(bytes: Uint8Array): string {
   return binary;
 }
 
-function serializeEvent(event: ReadableSpan['events'][number]): OtlpSpanEvent {
+function serializeEvent(
+  event: ReadableSpan['events'][number],
+  sanitizer?: AttributeSanitizer
+): OtlpSpanEvent {
   return {
     name: event.name,
     timeUnixNano: hrTimeToNanos(event.time),
-    attributes: toKeyValue(event.attributes),
+    attributes: toKeyValue(event.attributes, sanitizer),
     droppedAttributesCount: event.droppedAttributesCount ?? 0,
   };
 }
 
-function serializeLink(link: Link): OtlpLink {
+function serializeLink(link: Link, sanitizer?: AttributeSanitizer): OtlpLink {
   return {
     traceId: link.context.traceId,
     spanId: link.context.spanId,
     traceState: link.context.traceState?.serialize(),
-    attributes: toKeyValue(link.attributes),
+    attributes: toKeyValue(link.attributes, sanitizer),
     droppedAttributesCount: link.droppedAttributesCount ?? 0,
   };
 }
 
-function serializeSpan(span: ReadableSpan): OtlpSpan {
+function serializeSpan(span: ReadableSpan, sanitizer?: AttributeSanitizer): OtlpSpan {
   const status: OtlpSpan['status'] = { code: span.status.code };
   if (span.status.message) {
     status.message = span.status.message;
@@ -313,11 +324,11 @@ function serializeSpan(span: ReadableSpan): OtlpSpan {
     kind: span.kind,
     startTimeUnixNano: hrTimeToNanos(span.startTime),
     endTimeUnixNano: hrTimeToNanos(span.endTime),
-    attributes: toKeyValue(span.attributes),
+    attributes: toKeyValue(span.attributes, sanitizer),
     droppedAttributesCount: span.droppedAttributesCount ?? 0,
-    events: span.events.map(serializeEvent),
+    events: span.events.map((e) => serializeEvent(e, sanitizer)),
     droppedEventsCount: span.droppedEventsCount ?? 0,
-    links: span.links.map(serializeLink),
+    links: span.links.map((l) => serializeLink(l, sanitizer)),
     droppedLinksCount: span.droppedLinksCount ?? 0,
     status,
   };
@@ -341,7 +352,7 @@ function serializeResource(resource: Resource): ResourceSpans['resource'] {
   };
 }
 
-function groupSpans(spans: ReadableSpan[]): ResourceSpans[] {
+function groupSpans(spans: ReadableSpan[], sanitizer?: AttributeSanitizer): ResourceSpans[] {
   const byResource = new Map<string, { resource: Resource; spans: ReadableSpan[] }>();
 
   for (const span of spans) {
@@ -376,7 +387,7 @@ function groupSpans(spans: ReadableSpan[]): ResourceSpans[] {
           name: scope.name,
           version: scope.version,
         },
-        spans: scopedSpans.map(serializeSpan),
+        spans: scopedSpans.map((s) => serializeSpan(s, sanitizer)),
         schemaUrl: scope.schemaUrl,
       });
     }
@@ -404,10 +415,11 @@ function toTemporality(temporality: AggregationTemporality): MetricTemporality {
 
 function serializeNumberDataPoint(
   dataPoint: SumMetricData['dataPoints'][number] | GaugeMetricData['dataPoints'][number],
-  valueType: ValueType
+  valueType: ValueType,
+  sanitizer?: AttributeSanitizer
 ): NumberDataPoint {
   const base = {
-    attributes: toKeyValue(dataPoint.attributes),
+    attributes: toKeyValue(dataPoint.attributes, sanitizer),
     startTimeUnixNano: hrTimeToNanos(dataPoint.startTime),
     timeUnixNano: hrTimeToNanos(dataPoint.endTime),
   };
@@ -420,12 +432,13 @@ function serializeNumberDataPoint(
 }
 
 function serializeHistogramDataPoint(
-  dataPoint: HistogramMetricData['dataPoints'][number]
+  dataPoint: HistogramMetricData['dataPoints'][number],
+  sanitizer?: AttributeSanitizer
 ): HistogramDataPoint {
   const histogram = dataPoint.value;
 
   return {
-    attributes: toKeyValue(dataPoint.attributes),
+    attributes: toKeyValue(dataPoint.attributes, sanitizer),
     startTimeUnixNano: hrTimeToNanos(dataPoint.startTime),
     timeUnixNano: hrTimeToNanos(dataPoint.endTime),
     bucketCounts: histogram.buckets.counts.map((count) => String(count)),
@@ -437,26 +450,34 @@ function serializeHistogramDataPoint(
   };
 }
 
-function groupMetrics(resourceMetrics: ResourceMetrics[]): ResourceMetricsEnvelope[] {
+function groupMetrics(
+  resourceMetrics: ResourceMetrics[],
+  sanitizer?: AttributeSanitizer
+): ResourceMetricsEnvelope[] {
   return resourceMetrics.map((entry) => ({
     resource: serializeResource(entry.resource),
-    scopeMetrics: entry.scopeMetrics.map((scopeMetrics) => serializeScopeMetrics(scopeMetrics)),
+    scopeMetrics: entry.scopeMetrics.map((scopeMetrics) =>
+      serializeScopeMetrics(scopeMetrics, sanitizer)
+    ),
     schemaUrl: entry.resource.schemaUrl,
   }));
 }
 
-function serializeScopeMetrics(scopeMetrics: ScopeMetrics): ScopeMetricsEnvelope {
+function serializeScopeMetrics(
+  scopeMetrics: ScopeMetrics,
+  sanitizer?: AttributeSanitizer
+): ScopeMetricsEnvelope {
   return {
     scope: {
       name: scopeMetrics.scope.name,
       version: scopeMetrics.scope.version,
     },
-    metrics: scopeMetrics.metrics.map(serializeMetric),
+    metrics: scopeMetrics.metrics.map((m) => serializeMetric(m, sanitizer)),
     schemaUrl: scopeMetrics.scope.schemaUrl,
   };
 }
 
-function serializeMetric(metric: MetricData): OtlpMetric {
+function serializeMetric(metric: MetricData, sanitizer?: AttributeSanitizer): OtlpMetric {
   switch (metric.dataPointType) {
     case DataPointType.SUM: {
       const sumMetric = metric as SumMetricData;
@@ -468,7 +489,7 @@ function serializeMetric(metric: MetricData): OtlpMetric {
           aggregationTemporality: toTemporality(sumMetric.aggregationTemporality),
           isMonotonic: sumMetric.isMonotonic ?? false,
           dataPoints: sumMetric.dataPoints.map((dataPoint) =>
-            serializeNumberDataPoint(dataPoint, sumMetric.descriptor.valueType)
+            serializeNumberDataPoint(dataPoint, sumMetric.descriptor.valueType, sanitizer)
           ),
         },
       };
@@ -481,7 +502,7 @@ function serializeMetric(metric: MetricData): OtlpMetric {
         unit: gaugeMetric.descriptor.unit ?? '',
         gauge: {
           dataPoints: gaugeMetric.dataPoints.map((dataPoint) =>
-            serializeNumberDataPoint(dataPoint, gaugeMetric.descriptor.valueType)
+            serializeNumberDataPoint(dataPoint, gaugeMetric.descriptor.valueType, sanitizer)
           ),
         },
       };
@@ -494,7 +515,9 @@ function serializeMetric(metric: MetricData): OtlpMetric {
         unit: histogramMetric.descriptor.unit ?? '',
         histogram: {
           aggregationTemporality: toTemporality(histogramMetric.aggregationTemporality),
-          dataPoints: histogramMetric.dataPoints.map((dataPoint) => serializeHistogramDataPoint(dataPoint)),
+          dataPoints: histogramMetric.dataPoints.map((dataPoint) =>
+            serializeHistogramDataPoint(dataPoint, sanitizer)
+          ),
         },
       };
     }
@@ -517,6 +540,10 @@ abstract class BaseHttpExporter {
 
   private _shutdown = false;
 
+  protected readonly queue?: ExportQueue;
+
+  protected readonly attributeSanitizer?: AttributeSanitizer;
+
   constructor(options: ExporterOptions) {
     this.url = options.url;
     this.headers = {
@@ -524,9 +551,20 @@ abstract class BaseHttpExporter {
       ...options.headers,
     };
     this.timeoutMillis = options.timeoutMillis ?? 15_000;
+
+    if (options.attributeSanitizer) {
+      this.attributeSanitizer = new AttributeSanitizer(options.attributeSanitizer);
+    }
+
+    if (options.queueOptions) {
+      this.queue = new ExportQueue(
+        async (payload) => this.sendDirect(payload),
+        options.queueOptions
+      );
+    }
   }
 
-  protected async send(body: unknown): Promise<void> {
+  private async sendDirect(body: unknown): Promise<void> {
     if (this._shutdown) {
       throw new Error('Exporter is shut down');
     }
@@ -557,8 +595,23 @@ abstract class BaseHttpExporter {
     }
   }
 
+  protected async send(body: unknown): Promise<void> {
+    if (this.queue) {
+      await this.queue.enqueue(body);
+    } else {
+      await this.sendDirect(body);
+    }
+  }
+
+  getQueueMetrics(): QueueMetrics | null {
+    return this.queue ? this.queue.getMetrics() : null;
+  }
+
   async shutdown(): Promise<void> {
     this._shutdown = true;
+    if (this.queue) {
+      await this.queue.shutdown();
+    }
   }
 }
 
@@ -569,7 +622,9 @@ export class ReactNativeOTLPTraceExporter
   export(spans: ReadableSpan[], resultCallback: ExportResultCallback): void {
     (async () => {
       try {
-        const payload: TraceExportRequest = { resourceSpans: groupSpans(spans) };
+        const payload: TraceExportRequest = {
+          resourceSpans: groupSpans(spans, this.attributeSanitizer),
+        };
         await this.send(payload);
         resultCallback({ code: ExportResultCode.SUCCESS });
       } catch (err) {
@@ -597,7 +652,7 @@ export class ReactNativeOTLPMetricsExporter
     (async () => {
       try {
         const payload: MetricsExportRequest = {
-          resourceMetrics: groupMetrics([metrics]),
+          resourceMetrics: groupMetrics([metrics], this.attributeSanitizer),
         };
         await this.send(payload);
         resultCallback({ code: ExportResultCode.SUCCESS });
